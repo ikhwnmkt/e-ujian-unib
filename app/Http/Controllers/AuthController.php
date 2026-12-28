@@ -1,11 +1,14 @@
 <?php
+
 namespace App\Http\Controllers;
 
-use App\Models\{Attempt, User};
+use App\Models\Attempt;
+use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
 use Laravel\Socialite\Facades\Socialite;
@@ -13,19 +16,29 @@ use Laravel\Socialite\Facades\Socialite;
 class AuthController extends Controller
 {
     private const GOOGLE_OTP_SESSION = 'google_otp';
+
     private const GOOGLE_OTP_TTL_MINUTES = 10;
+
     private const GOOGLE_OTP_MAX_ATTEMPTS = 5;
 
-    public function showLogin() { return view('auth.login'); }
-    public function showRegister() { return view('auth.register'); }
+    public function showLogin()
+    {
+        return view('auth.login');
+    }
+
+    public function showRegister()
+    {
+        return view('auth.register');
+    }
 
     public function showGoogleOtp(Request $r)
     {
         $challenge = $r->session()->get(self::GOOGLE_OTP_SESSION);
         $user = $challenge ? User::find($challenge['user_id'] ?? null) : null;
 
-        if (!$user || ($challenge['expires_at'] ?? 0) <= now()->timestamp) {
+        if (! $user || ($challenge['expires_at'] ?? 0) <= now()->timestamp) {
             $r->session()->forget(self::GOOGLE_OTP_SESSION);
+
             return redirect()->route('login')->withErrors([
                 'email' => 'Sesi OTP tidak valid atau sudah kedaluwarsa. Silakan masuk dengan Google lagi.',
             ]);
@@ -37,21 +50,28 @@ class AuthController extends Controller
     public function login(Request $r)
     {
         $cred = $r->validate(['email' => 'required|email', 'password' => 'required']);
-        
+
         $user = User::where('email', $cred['email'])->first();
-        if (!$user || !Hash::check($cred['password'], $user->password)) {
+        if (! $user || ! Hash::check($cred['password'], $user->password)) {
             return back()->withErrors(['email' => 'Email atau password salah.'])->onlyInput('email');
+        }
+
+        if ($user->status === 'nonaktif') {
+            return back()->withErrors([
+                'email' => 'Akun Anda berstatus nonaktif. Silakan hubungi administrator.',
+            ])->onlyInput('email');
         }
 
         // 1. Larangan Multi-Device saat Mahasiswa sedang Ujian Aktif
         if ($user->role === 'mahasiswa') {
-            $activeAttempts = Attempt::with('test')
+            $user->loadMissing('enrolledClassrooms:id');
+            $activeAttempts = Attempt::with('test.schedules')
                 ->where('user_id', $user->id)
                 ->whereNull('finished_at')
                 ->get();
 
-            $hasActiveExam = $activeAttempts->contains(function ($attempt) {
-                return $attempt->test && $attempt->test->berlangsung();
+            $hasActiveExam = $activeAttempts->contains(function ($attempt) use ($user) {
+                return $attempt->test && $attempt->test->berlangsung($user);
             });
 
             if ($hasActiveExam) {
@@ -78,6 +98,7 @@ class AuthController extends Controller
 
         Auth::login($user, $r->boolean('remember'));
         $r->session()->regenerate();
+
         return redirect()->route('dashboard');
     }
 
@@ -87,10 +108,13 @@ class AuthController extends Controller
             'name' => 'required|string|max:255',
             'email' => 'required|email|unique:users',
             'nomor_induk' => 'required|string|max:30',
-            'role' => 'required|in:mahasiswa,dosen',
+            'prodi' => 'nullable|string|max:255',
+            'kelas' => 'nullable|string|max:10',
             'password' => 'required|min:6|confirmed',
         ]);
+        $data['role'] = 'mahasiswa';
         Auth::login(User::create($data));
+
         return redirect()->route('dashboard');
     }
 
@@ -99,18 +123,30 @@ class AuthController extends Controller
         Auth::logout();
         $r->session()->invalidate();
         $r->session()->regenerateToken();
+
         return redirect()->route('login');
     }
 
-    public function googleRedirect() { return Socialite::driver('google')->redirect(); }
-
+    public function googleRedirect()
+    {
+        return Socialite::driver('google')->redirect();
+    }
 
     public function googleCallback(Request $r)
     {
-        $g = Socialite::driver('google')->user();
+        try {
+            $g = Socialite::driver('google')->user();
+        } catch (\Throwable $e) {
+            Log::error('Autentikasi Google gagal.', ['exception' => $e->getMessage(), 'type' => $e::class]);
+
+            return redirect()->route('login')->withErrors([
+                'email' => 'Gagal masuk dengan Google. Silakan coba lagi.',
+            ]);
+        }
+
         $email = $g->getEmail();
 
-        if (!$email || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        if (! $email || ! filter_var($email, FILTER_VALIDATE_EMAIL)) {
             return redirect()->route('login')->withErrors([
                 'email' => 'Akun Google tidak menyediakan alamat email yang valid.',
             ]);
@@ -121,19 +157,26 @@ class AuthController extends Controller
             [
                 'name' => $g->getName() ?: Str::before($email, '@'),
                 'password' => Str::random(24),
-                'role' => 'mahasiswa'
+                'role' => 'mahasiswa',
             ]
         );
 
+        if ($user->status === 'nonaktif') {
+            return redirect()->route('login')->withErrors([
+                'email' => 'Akun Anda berstatus nonaktif. Silakan hubungi administrator.',
+            ]);
+        }
+
         // Proteksi login multi-device saat ujian
         if ($user->role === 'mahasiswa') {
-            $activeAttempts = Attempt::with('test')
+            $user->loadMissing('enrolledClassrooms:id');
+            $activeAttempts = Attempt::with('test.schedules')
                 ->where('user_id', $user->id)
                 ->whereNull('finished_at')
                 ->get();
 
-            $hasActiveExam = $activeAttempts->contains(function ($attempt) {
-                return $attempt->test && $attempt->test->berlangsung();
+            $hasActiveExam = $activeAttempts->contains(function ($attempt) use ($user) {
+                return $attempt->test && $attempt->test->berlangsung($user);
             });
 
             if ($hasActiveExam) {
@@ -161,26 +204,35 @@ class AuthController extends Controller
         return redirect()->route('google.otp');
     }
 
-
     public function verifyGoogleOtp(Request $r)
     {
         $data = $r->validate(['code' => 'required|string|digits:6']);
         $challenge = $r->session()->get(self::GOOGLE_OTP_SESSION);
         $user = $challenge ? User::find($challenge['user_id'] ?? null) : null;
 
-        if (!$user || ($challenge['expires_at'] ?? 0) <= now()->timestamp) {
+        if (! $user || ($challenge['expires_at'] ?? 0) <= now()->timestamp) {
             $r->session()->forget(self::GOOGLE_OTP_SESSION);
+
             return redirect()->route('login')->withErrors([
                 'email' => 'Kode OTP tidak valid atau sudah kedaluwarsa. Silakan masuk dengan Google lagi.',
+            ]);
+        }
+
+        if ($user->status === 'nonaktif') {
+            $r->session()->forget(self::GOOGLE_OTP_SESSION);
+
+            return redirect()->route('login')->withErrors([
+                'email' => 'Akun Anda berstatus nonaktif. Silakan hubungi administrator.',
             ]);
         }
 
         $challenge['attempts'] = ($challenge['attempts'] ?? 0) + 1;
         $r->session()->put(self::GOOGLE_OTP_SESSION, $challenge);
 
-        if (!Hash::check($data['code'], $challenge['code_hash'] ?? '')) {
+        if (! Hash::check($data['code'], $challenge['code_hash'] ?? '')) {
             if ($challenge['attempts'] >= self::GOOGLE_OTP_MAX_ATTEMPTS) {
                 $r->session()->forget(self::GOOGLE_OTP_SESSION);
+
                 return redirect()->route('login')->withErrors([
                     'email' => 'Batas percobaan OTP tercapai. Silakan masuk dengan Google lagi.',
                 ]);
@@ -191,7 +243,7 @@ class AuthController extends Controller
 
         $r->session()->forget(self::GOOGLE_OTP_SESSION);
         $user->forceFill(['email_verified_at' => now()])->save();
-        
+
         Auth::login($user);
         $r->session()->regenerate();
 
@@ -202,42 +254,6 @@ class AuthController extends Controller
             ->delete();
 
         return redirect()->route('dashboard');
-
-        if ($user->role === 'mahasiswa') {
-            $activeAttempts = Attempt::with('test')
-                ->where('user_id', $user->id)
-                ->whereNull('finished_at')
-                ->get();
-
-            $hasActiveExam = $activeAttempts->contains(function ($attempt) {
-                return $attempt->test && $attempt->test->berlangsung();
-            });
-
-            if ($hasActiveExam) {
-                $cutoff = now()->subMinutes((int) config('session.lifetime', 120))->timestamp;
-                $activeOtherSession = DB::table('sessions')
-                    ->where('user_id', $user->id)
-                    ->where('id', '!=', request()->session()->getId())
-                    ->where('last_activity', '>=', $cutoff)
-                    ->exists();
-
-                if ($activeOtherSession) {
-                    return redirect()->route('login')->withErrors([
-                        'email' => 'Akun Anda sedang aktif mengikuti ujian di perangkat lain. Dilarang login multi-device selama ujian berlangsung.',
-                    ]);
-                }
-            }
-        }
-
-        DB::table('sessions')
-            ->where('user_id', $user->id)
-            ->where('id', '!=', request()->session()->getId())
-            ->delete();
-
-        Auth::login($user);
-        $r->session()->regenerate();
-
-        return redirect()->route('dashboard');
     }
 
     public function resendGoogleOtp(Request $r)
@@ -245,8 +261,9 @@ class AuthController extends Controller
         $challenge = $r->session()->get(self::GOOGLE_OTP_SESSION);
         $user = $challenge ? User::find($challenge['user_id'] ?? null) : null;
 
-        if (!$user) {
+        if (! $user) {
             $r->session()->forget(self::GOOGLE_OTP_SESSION);
+
             return redirect()->route('login')->withErrors([
                 'email' => 'Sesi OTP tidak valid. Silakan masuk dengan Google lagi.',
             ]);
@@ -269,7 +286,7 @@ class AuthController extends Controller
         ]);
 
         Mail::raw(
-            "Kode OTP untuk masuk ke E-Ujian UNIB adalah: {$code}\n\nKode ini berlaku selama " . self::GOOGLE_OTP_TTL_MINUTES . " menit. Jangan berikan kode ini kepada siapa pun.",
+            "Kode OTP untuk masuk ke E-Ujian UNIB adalah: {$code}\n\nKode ini berlaku selama ".self::GOOGLE_OTP_TTL_MINUTES.' menit. Jangan berikan kode ini kepada siapa pun.',
             fn ($message) => $message->to($user->email)->subject('Kode OTP Login E-Ujian UNIB')
         );
     }
@@ -278,6 +295,6 @@ class AuthController extends Controller
     {
         [$name, $domain] = explode('@', $email, 2);
 
-        return substr($name, 0, 1) . str_repeat('*', max(strlen($name) - 1, 2)) . '@' . $domain;
+        return substr($name, 0, 1).str_repeat('*', max(strlen($name) - 1, 2)).'@'.$domain;
     }
 }

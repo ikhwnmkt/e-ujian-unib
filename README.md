@@ -82,7 +82,7 @@ Run `php artisan migrate:fresh --seed` locally to populate the QA accounts below
 - **Zero Frontend Framework Bloat:** Server-rendered Laravel Blade views paired with a custom CSS design system (`public/css/app.css`) featuring WCAG AA semantic contrast tokens, skip-link navigation, and vanilla JS `fetch` for autosave and live polling.
 
 ### Testing & Production Readiness
-- **Automated Test Suite:** **74 feature tests (816 assertions)** covering concurrency/edge cases, security & auth hardening, Google OTP flow, classroom integration, essay grading, and live monitoring.
+- **Automated Test Suite:** **75 feature tests (827 assertions)** covering concurrency/edge cases, security & auth hardening, Google OTP flow, classroom integration, essay grading, and live monitoring.
 - **CI Pipeline:** GitHub Actions matrix testing on **PHP 8.2** and **PHP 8.4** (`.github/workflows/ci.yml`).
 - **Containerized Runtime:** Multi-stage **FrankenPHP** + Caddy image (`Dockerfile`, `Caddyfile`) configured for Vercel Container deployment.
 - **Supabase PostgreSQL Pooler Support:** `config/database.php` automatically enables `PDO::ATTR_EMULATE_PREPARES => true` when `DB_PORT=6543` (Supabase PgBouncer Transaction Pooler), overrideable via `DB_PGSQL_EMULATE_PREPARES`.
